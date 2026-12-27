@@ -1,0 +1,25 @@
+name: Smart BMS CI
+on: [push, pull_request]
+jobs:
+  validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: make -C engine all test
+      - run: node --test server/engine.test.js
+      - run: npm install && npm run build
+        working-directory: web
+      - run: docker compose up -d --build
+      - run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/api/health; then break; fi
+            sleep 2
+          done
+          node scripts/smoke.mjs
+      - if: always()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v

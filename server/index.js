@@ -1,0 +1,17 @@
+import express from 'express';
+import pg from 'pg';
+import {readFile} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
+import {simulate,scenarios,faults} from './engine.js';
+const pool=new pg.Pool({connectionString:process.env.DATABASE_URL});
+await pool.query(await readFile(new URL('./schema.sql',import.meta.url),'utf8'));
+const app=express();app.use(express.json({limit:'16kb'}));
+const route=fn=>(req,res,next)=>Promise.resolve(fn(req,res)).catch(next);
+app.get('/api/health',route(async(req,res)=>{await pool.query('SELECT 1');res.json({status:'ok'});}));
+app.get('/api/simulations',route(async(req,res)=>{res.json((await pool.query('SELECT * FROM simulation_runs ORDER BY id DESC LIMIT 100')).rows);}));
+app.post('/api/simulations',route(async(req,res)=>{const scenario=req.body?.scenario;if(!scenarios.includes(scenario))return res.status(400).json({error:'Invalid scenario'});const telemetry=await simulate(scenario),events=faults(telemetry);const client=await pool.connect();try{await client.query('BEGIN');const {rows:[run]}=await client.query('INSERT INTO simulation_runs(scenario,final_status) VALUES($1,$2) RETURNING *',[scenario,telemetry.at(-1).safety]);for(const row of telemetry)await client.query('INSERT INTO telemetry(run_id,step,data) VALUES($1,$2,$3)',[run.id,row.step,JSON.stringify(row)]);for(const f of events)await client.query('INSERT INTO fault_events(run_id,step,cell,fault_type) VALUES($1,$2,$3,$4)',[run.id,f.step,f.cell,f.fault_type]);await client.query('COMMIT');res.status(201).json({run,telemetry,faults:events});}catch(e){await client.query('ROLLBACK');throw e;}finally{client.release();}}));
+app.get('/api/simulations/:id',route(async(req,res)=>{if(!/^\d{1,18}$/.test(req.params.id))return res.status(400).json({error:'Invalid id'});const id=req.params.id;const {rows:[run]}=await pool.query('SELECT * FROM simulation_runs WHERE id=$1',[id]);if(!run)return res.status(404).json({error:'Run not found'});const telemetry=(await pool.query('SELECT data FROM telemetry WHERE run_id=$1 ORDER BY step',[id])).rows.map(r=>r.data);const faults=(await pool.query('SELECT step,cell,fault_type FROM fault_events WHERE run_id=$1 ORDER BY id',[id])).rows;res.json({run,telemetry,faults});}));
+app.use('/api',(req,res)=>res.status(404).json({error:'Not found'}));
+app.use(express.static(fileURLToPath(new URL('../web/dist',import.meta.url))));
+app.use((err,req,res,next)=>{console.error(err.message);res.status(err.status===400?400:500).json({error:err.status===400?'Invalid request':'Simulation service failed'});});
+app.listen(process.env.PORT||8080,'0.0.0.0');
